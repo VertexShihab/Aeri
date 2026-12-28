@@ -25,30 +25,39 @@
 //! process's id ([`start_after_exit`]) and waits for it to exit before going on.
 //!
 //! A download is checked against the SHA-256 GitHub's API gives for it before it's
-//! unpacked or run, as is one kept from an earlier check.
+//! unpacked or run, as is one kept from an earlier check. Without one it isn't installed.
 //!
 //! Release notes (the release's Markdown body) are kept per version: the one a check
 //! finds, and any other on request ([`Updater::notes`]), for the update dialog, the
 //! card shown after updating and Settings.
 //!
-//! Two channels, both picked from the list of releases: stable takes the newest
-//! published release; nightly also takes the prereleases built from main every night
-//! there are new changes (tagged `v<version>-nightly.<date>`, named after the version
-//! they lead up to; see .github/scripts/nightly-version.sh), whichever is newer. A
-//! nightly build knows its version from `YTM_VERSION`, set when it was built. Switching
-//! back to stable from a nightly installs the latest stable release, though its version
-//! is lower.
+//! Two channels: stable takes the newest published release; nightly also takes the
+//! prereleases built from main every night there are new changes (tagged
+//! `v<version>-nightly.<date>`, named after the version they lead up to; see
+//! .github/scripts/nightly-version.sh), whichever is newer. A nightly build knows its
+//! version from `YTM_VERSION`, set when it was built. Switching back to stable from a
+//! nightly installs the latest stable release, though its version is lower.
+//!
+//! A check asks github.com first, which doesn't count against the API limit below:
+//! on stable, where `releases/latest` redirects to; on nightly, the releases Atom
+//! feed, since the latest redirect never points at a prerelease. An up-to-date copy
+//! spends no API quota at all. Only a version worth installing is fetched from the
+//! API (its assets, hashes and notes), and the list of releases is the fallback when
+//! the redirect or feed can't be read, or points at a 2.0.x joke release (see
+//! [`newer`]): GitHub's latest release is the one copies before 2.0.3 read, so it can
+//! stay the 2.0.3 that brings 2.0.2 back to 0.x while 0.x goes on.
 //!
 //! Dev hooks: `YTM_UPDATE_FORCE=1` treats any build as installed; `YTM_UPDATE_AS=<ver>`
 //! pretends to be that version; `YTM_UPDATE_FLATPAK=1` (Linux) acts as a Flatpak;
 //! `YTM_UPDATE_DRYRUN=1` logs the install command
 //! instead of running it; `YTM_UPDATE_FEED=<url>` reads the release (or the list of
-//! releases) from there.
+//! releases) from there (its assets need a `digest`, as GitHub's have).
 //!
 //! GitHub's API allows 60 requests an hour without a token, shared by everyone on the
 //! same IP address (a VPN, a proxy, a carrier's NAT). `YTM_GITHUB_TOKEN` sends a token
 //! with them for 5,000 an hour ([`github_api`]); a check turned down for the limit
-//! tries again when it ends ([`State::RateLimited`]).
+//! tries again when it ends ([`State::RateLimited`]), and doesn't ask the API again
+//! before then. Checks run shortly after launch and then every six hours.
 
 use std::cmp::Ordering;
 use std::ffi::OsString;
@@ -60,9 +69,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
-const ALL_RELEASES: &str = "https://api.github.com/repos/VertexShihab/ytm-rs/releases";
-const BY_TAG: &str = "https://api.github.com/repos/VertexShihab/ytm-rs/releases/tags/v";
-pub const RELEASES: &str = "https://github.com/VertexShihab/ytm-rs/releases";
+const ALL_RELEASES: &str = "https://api.github.com/repos/VertexShihab/Aeri/releases";
+const BY_TAG: &str = "https://api.github.com/repos/VertexShihab/Aeri/releases/tags/";
+pub const RELEASES: &str = "https://github.com/VertexShihab/Aeri/releases";
+/// Where the newest stable release is: github.com redirects this to its tag page,
+/// without touching the API limit.
+const LATEST: &str = "https://github.com/VertexShihab/Aeri/releases/latest";
+/// The newest releases, prereleases included, as an Atom feed: the nightly channel's
+/// quota-free probe, since `releases/latest` never points at a prerelease.
+const ATOM: &str = "https://github.com/VertexShihab/Aeri/releases.atom";
 
 /// The first argument of the staged helper (see [`apply_main`]).
 const APPLY_FLAG: &str = "--apply-update";
@@ -103,6 +118,9 @@ pub struct Updater {
     downloads: Arc<Mutex<Option<Option<u64>>>>,
     /// The nightly channel, rather than stable.
     nightly: Arc<AtomicBool>,
+    /// When the API may be asked again, after it turned a check down for its rate
+    /// limit: until then a check only makes its quota-free probe.
+    api_backoff: Arc<Mutex<Option<Instant>>>,
 }
 
 /// What a nightly's version has between the base version and its build number.
@@ -113,6 +131,11 @@ const NIGHTLY: &str = "-nightly.";
 /// (`0.4.1-nightly.20261126` from Cargo.toml's 0.4.0), or Cargo.toml's.
 pub fn build_version() -> String {
     option_env!("YTM_VERSION").filter(|v| !v.is_empty()).unwrap_or(env!("CARGO_PKG_VERSION")).to_owned()
+}
+
+/// Whether the release workflow built this copy, a nightly included: only it sets `YTM_VERSION`.
+pub fn release_build() -> bool {
+    option_env!("YTM_VERSION").is_some_and(|v| !v.is_empty())
 }
 
 pub fn current_version() -> String {
@@ -581,6 +604,86 @@ fn wanted(tag: &str, current: &str, nightly: bool) -> bool {
     newer(tag, current) || (!nightly && is_nightly(current) && !is_nightly(tag) && !tag.is_empty() && tag.trim_start_matches('v') != current)
 }
 
+/// Whether `tag` is one of the 2.0.x joke releases (see [`newer`]), which GitHub's
+/// latest release can stay pinned to while 0.x goes on: a probe that lands on one
+/// says nothing about the newest release, so the check falls back to the API list.
+fn joke(tag: &str) -> bool {
+    let mut parts = tag.trim_start_matches('v').split('.');
+    parts.next() == Some("2") && parts.next() == Some("0")
+}
+
+/// Whether `tag` is a release's tag as the release workflow makes them, and whether
+/// it's a nightly's: `v<version>` or `v<version>-nightly.<build>`, all numbers. Test
+/// builds are tagged otherwise, which is how the Atom feed (which doesn't say
+/// "prerelease") tells them from releases.
+fn release_tag(tag: &str) -> Option<bool> {
+    let numbers = |s: &str, least: usize| {
+        let parts: Vec<&str> = s.split('.').collect();
+        (parts.len() >= least && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))).then_some(())
+    };
+    let version = tag.strip_prefix('v')?;
+    match version.split_once(NIGHTLY) {
+        Some((base, build)) => {
+            numbers(base, 2)?;
+            numbers(build, 1)?;
+            Some(true)
+        }
+        None => {
+            numbers(version, 2)?;
+            Some(false)
+        }
+    }
+}
+
+/// `%XX` escapes undone, as a tag in a URL may carry them.
+fn percent_decode(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = s.get(i + 1..i + 3)?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// The release tag a `releases/latest` redirect points at, from its `Location`.
+fn tag_from_location(location: &str) -> Option<String> {
+    let rest = location.split("/releases/tag/").nth(1)?;
+    let tag = percent_decode(rest.split(['/', '?', '#']).next()?)?;
+    release_tag(&tag).map(|_| tag)
+}
+
+/// The release tags in the Atom feed, newest first as it lists them, each once. Only
+/// the entries' own links count: a release's notes are escaped in the feed, so a link
+/// to another release in them can't match.
+fn atom_tags(feed: &str) -> Vec<String> {
+    let prefix = format!("href=\"{RELEASES}/tag/");
+    let mut tags: Vec<String> = Vec::new();
+    for rest in feed.split(&prefix).skip(1) {
+        let Some(raw) = rest.split('"').next() else { continue };
+        let Some(tag) = percent_decode(raw.split(['/', '?', '#']).next().unwrap_or_default()) else { continue };
+        if release_tag(&tag).is_some() && !tags.contains(&tag) {
+            tags.push(tag);
+        }
+    }
+    tags
+}
+
+/// The tag a channel would install from the feed's tags: the newest stable one, or on
+/// the nightly channel the newest stable or nightly one, as [`pick_release`] picks
+/// from the API list. The feed holds the newest releases first, and a nightly is
+/// named after the version it leads up to, so the newest of either kind is in it.
+fn pick_tag(tags: &[String], nightly: bool) -> Option<String> {
+    tags.iter().filter(|t| nightly || !is_nightly(t)).reduce(|best, t| if newer(t, best) { t } else { best }).cloned()
+}
+
 impl Updater {
     pub fn new(data_dir: &Path, nightly: bool, wake: impl Fn() + Send + Sync + 'static) -> Self {
         let dir = data_dir.join("updates");
@@ -598,6 +701,7 @@ impl Updater {
             notes: Default::default(),
             downloads: Default::default(),
             nightly: Arc::new(AtomicBool::new(nightly)),
+            api_backoff: Default::default(),
         }
     }
 
@@ -639,7 +743,7 @@ impl Updater {
         std::thread::spawn(move || {
             let fetch = async {
                 let http = client()?;
-                let release: serde_json::Value = github_api(&http, &format!("{BY_TAG}{version}")).await?.json().await?;
+                let release: serde_json::Value = github_api(&http, &format!("{BY_TAG}v{version}")).await?.json().await?;
                 anyhow::Ok(release["body"].as_str().map(str::to_owned))
             };
             let body = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
@@ -734,17 +838,109 @@ impl Updater {
 
     async fn run(&self, nightly: bool) -> anyhow::Result<State> {
         let http = client()?;
-        // The list, on stable too: GitHub's latest release is the one copies before 2.0.3
-        // read, so it can stay the 2.0.3 that brings 2.0.2 back to 0.x while 0.x goes on.
-        let feed = std::env::var("YTM_UPDATE_FEED").unwrap_or_else(|_| format!("{ALL_RELEASES}?per_page=30"));
-        let feed: serde_json::Value = github_api(&http, &feed).await?.json().await?;
-        let release = pick_release(feed, nightly).ok_or_else(|| anyhow::anyhow!("no releases found"))?;
+        let current = current_version();
+        // The dev hook reads the release (or the list) from where it says, as before.
+        if let Ok(feed) = std::env::var("YTM_UPDATE_FEED") {
+            let feed: serde_json::Value = github_api(&http, &feed).await?.json().await?;
+            let release = pick_release(feed, nightly).ok_or_else(|| anyhow::anyhow!("no releases found"))?;
+            return self.finish(&http, release, nightly, &current).await;
+        }
+        // The quota-free probe first: where `releases/latest` points on stable, the
+        // Atom feed's newest on nightly. Up to date spends no API quota.
+        let probe = if nightly { self.atom_candidate().await } else { self.latest_tag().await.map(Some) };
+        match probe {
+            Ok(Some(tag)) if !joke(&tag) => {
+                if !wanted(&tag, &current, nightly) {
+                    log::info!("update: {current} is current (latest {tag}, {} channel)", if nightly { "nightly" } else { "stable" });
+                    return Ok(State::UpToDate);
+                }
+                // Worth installing: the API only enriches it (assets, hashes, notes).
+                match self.enrich(&http, &tag).await {
+                    Ok(Some(release)) => return self.finish(&http, release, nightly, &current).await,
+                    Ok(None) => log::warn!("update: the API's {tag} isn't the release the probe found, asking for the list"),
+                    // Turned down for the limit: the list would be too, so wait it out.
+                    Err(e) if e.downcast_ref::<RateLimited>().is_some() => return Err(e),
+                    Err(e) => log::warn!("update: couldn't fetch {tag} from the API ({e:#}), asking for the list"),
+                }
+            }
+            Ok(_) => log::warn!("update: the probe found no release to go by, asking the API for the list"),
+            Err(e) => log::warn!("update: the probe failed ({e:#}), asking the API for the list"),
+        }
+        let release = self.list_release(&http, nightly).await?;
+        self.finish(&http, release, nightly, &current).await
+    }
+
+    /// The newest stable release's tag, from where `releases/latest` redirects.
+    async fn latest_tag(&self) -> anyhow::Result<String> {
+        let http = client_no_redirect()?;
+        let resp = http.get(LATEST).timeout(Duration::from_secs(60)).send().await?;
+        let location = resp.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()).unwrap_or_default();
+        tag_from_location(location).ok_or_else(|| anyhow::anyhow!("{LATEST} answered {} with no release tag", resp.status()))
+    }
+
+    /// The nightly channel's candidate tag, from the releases Atom feed.
+    async fn atom_candidate(&self) -> anyhow::Result<Option<String>> {
+        let http = client()?;
+        let feed = http.get(ATOM).timeout(Duration::from_secs(60)).send().await?.error_for_status()?.text().await?;
+        Ok(pick_tag(&atom_tags(&feed), true))
+    }
+
+    /// One API request for JSON, remembering a refusal for the rate limit so later
+    /// checks don't ask again until it ends ([`Updater::api_wait`]).
+    async fn api_json(&self, http: &reqwest::Client, url: &str) -> anyhow::Result<serde_json::Value> {
+        match github_api(http, url).await {
+            Ok(resp) => {
+                let value = resp.json().await?;
+                *self.api_backoff.lock().unwrap() = None;
+                Ok(value)
+            }
+            Err(e) => {
+                if let Some(&RateLimited(until)) = e.downcast_ref::<RateLimited>() {
+                    *self.api_backoff.lock().unwrap() = Some(until);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// When the API may be asked again, if a refusal for its rate limit is still on.
+    fn api_wait(&self) -> Option<Instant> {
+        (*self.api_backoff.lock().unwrap()).filter(|until| *until > Instant::now())
+    }
+
+    /// The release `tag` names, from the API: its assets, hashes and notes. `None`
+    /// when what the API gives isn't that release as the channel takes it (a draft, or
+    /// a prerelease that isn't a nightly: the probe can't tell those apart), so the
+    /// caller falls back to the list.
+    async fn enrich(&self, http: &reqwest::Client, tag: &str) -> anyhow::Result<Option<serde_json::Value>> {
+        if let Some(until) = self.api_wait() {
+            return Err(RateLimited(until).into());
+        }
+        let release = self.api_json(http, &format!("{BY_TAG}{tag}")).await?;
+        let usable = release["tag_name"].as_str() == Some(tag)
+            && !release["draft"].as_bool().unwrap_or(false)
+            && (!release["prerelease"].as_bool().unwrap_or(false) || is_nightly(tag));
+        Ok(usable.then_some(release))
+    }
+
+    /// The release to update to from the API's list, as checks picked before the
+    /// probe: the fallback when the probe or the enrichment can't be gone by.
+    async fn list_release(&self, http: &reqwest::Client, nightly: bool) -> anyhow::Result<serde_json::Value> {
+        if let Some(until) = self.api_wait() {
+            return Err(RateLimited(until).into());
+        }
+        let feed = self.api_json(http, &format!("{ALL_RELEASES}?per_page=30")).await?;
+        pick_release(feed, nightly).ok_or_else(|| anyhow::anyhow!("no releases found"))
+    }
+
+    /// A release in hand: say so, or download and ready the file this copy updates
+    /// from, as the channel and the copy's kind decide.
+    async fn finish(&self, http: &reqwest::Client, release: serde_json::Value, nightly: bool, current: &str) -> anyhow::Result<State> {
         let tag = release["tag_name"].as_str().unwrap_or_default();
         if let Some(body) = release["body"].as_str() {
             self.notes.lock().unwrap().insert(tag.trim_start_matches('v').to_owned(), Some(body.to_owned()));
         }
-        let current = current_version();
-        if !wanted(tag, &current, nightly) {
+        if !wanted(tag, current, nightly) {
             log::info!("update: {current} is current (latest {tag}, {} channel)", if nightly { "nightly" } else { "stable" });
             return Ok(State::UpToDate);
         }
@@ -769,6 +965,8 @@ impl Updater {
             log::info!("update: {version} is out");
             return Ok(State::Available { version, url: url.to_owned() });
         }
+        // Nothing is installed that can't be checked, so without a hash it isn't downloaded.
+        let sum = asset_sha256(asset).ok_or_else(|| anyhow::anyhow!("release {tag} gives no SHA-256 for {want}"))?;
         let size = asset["size"].as_u64().unwrap_or(0);
         std::fs::create_dir_all(&self.dir)?;
         let path = self.dir.join(want);
@@ -799,15 +997,10 @@ impl Updater {
         }
         // Against the hash GitHub's API gives for the asset, a download kept from an
         // earlier check too: the right size doesn't say the file is the release's.
-        match asset_sha256(asset) {
-            Some(sum) => {
-                let got = file_sha256(&path)?;
-                if got != sum {
-                    let _ = std::fs::remove_file(&path);
-                    anyhow::bail!("{want}'s SHA-256 is {got}, not {sum}");
-                }
-            }
-            None => log::warn!("update: release {tag} gives no SHA-256 for {want}, so it isn't checked"),
+        let got = file_sha256(&path)?;
+        if got != sum {
+            let _ = std::fs::remove_file(&path);
+            anyhow::bail!("{want}'s SHA-256 is {got}, not {sum}");
         }
         // Old downloads are no longer needed.
         if let Ok(rd) = std::fs::read_dir(&self.dir) {
@@ -1131,15 +1324,101 @@ fn rate_limit_wait(status: reqwest::StatusCode, headers: &reqwest::header::Heade
 }
 
 fn client() -> anyhow::Result<reqwest::Client> {
-    Ok(crate::proxy::apply(reqwest::Client::builder()).user_agent(concat!("Aeri/", env!("CARGO_PKG_VERSION"))).connect_timeout(std::time::Duration::from_secs(10)).read_timeout(std::time::Duration::from_secs(30)).build()?)
+    build_client(true)
+}
+
+/// The same client, not following redirects: the `releases/latest` probe reads where
+/// it points instead of fetching the release page it points at.
+fn client_no_redirect() -> anyhow::Result<reqwest::Client> {
+    build_client(false)
+}
+
+fn build_client(follow_redirects: bool) -> anyhow::Result<reqwest::Client> {
+    let mut builder = crate::proxy::apply(reqwest::Client::builder())
+        .user_agent(concat!("Aeri/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .read_timeout(std::time::Duration::from_secs(30));
+    if !follow_redirects {
+        builder = builder.redirect(reqwest::redirect::Policy::none());
+    }
+    Ok(builder.build()?)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ASSET_APPS, Kind, asset_name, asset_sha256, deb_version, file_sha256, find_asset, in_flatpak, launch_nightly, newer, pacman_package, pick_release, rate_limit_wait, rpm_package, wanted};
+    use super::{
+        ALL_RELEASES, ASSET_APPS, ATOM, BY_TAG, Kind, LATEST, RELEASES, asset_name, asset_sha256, atom_tags, deb_version, file_sha256, find_asset, in_flatpak, joke, launch_nightly, newer, pacman_package,
+        pick_release, pick_tag, rate_limit_wait, release_tag, rpm_package, tag_from_location, wanted,
+    };
     use reqwest::{StatusCode, header::HeaderMap};
     use serde_json::json;
     use std::time::{Duration, UNIX_EPOCH};
+
+    /// The updater asks the Aeri repo, not the name it had before the rename (which
+    /// only still answers by redirect).
+    #[test]
+    fn the_repo_is_aeri() {
+        assert_eq!(ALL_RELEASES, "https://api.github.com/repos/VertexShihab/Aeri/releases");
+        assert_eq!(BY_TAG, "https://api.github.com/repos/VertexShihab/Aeri/releases/tags/");
+        assert_eq!(RELEASES, "https://github.com/VertexShihab/Aeri/releases");
+        assert_eq!(LATEST, "https://github.com/VertexShihab/Aeri/releases/latest");
+        assert_eq!(ATOM, "https://github.com/VertexShihab/Aeri/releases.atom");
+    }
+
+    /// Where `releases/latest` points, read from the redirect alone.
+    #[test]
+    fn the_latest_redirect_names_the_tag() {
+        assert_eq!(tag_from_location("https://github.com/VertexShihab/Aeri/releases/tag/v0.5.1").as_deref(), Some("v0.5.1"));
+        assert_eq!(tag_from_location("/VertexShihab/Aeri/releases/tag/v0.5.2-nightly.20261228").as_deref(), Some("v0.5.2-nightly.20261228"));
+        assert_eq!(tag_from_location("https://github.com/VertexShihab/Aeri/releases/tag/v0%2E5%2E1?x=1").as_deref(), Some("v0.5.1"));
+        // No release yet, or a tag no release workflow makes: the probe says nothing.
+        assert_eq!(tag_from_location("https://github.com/VertexShihab/Aeri/releases"), None);
+        assert_eq!(tag_from_location("https://github.com/VertexShihab/Aeri/releases/tag/test-wayland-tray-1"), None);
+        assert_eq!(tag_from_location(""), None);
+    }
+
+    #[test]
+    fn release_tags_are_the_workflows() {
+        assert_eq!(release_tag("v0.5.1"), Some(false));
+        assert_eq!(release_tag("v0.5.2-nightly.20261228"), Some(true));
+        assert_eq!(release_tag("v0.5.2-nightly.20261228.2"), Some(true));
+        for tag in ["0.5.1", "v0.5.x", "v0.5.1-beta.1", "v0.5.2-nightly.", "v0.5.2-nightly.2026a", "test-wayland-tray-1", ""] {
+            assert_eq!(release_tag(tag), None, "{tag}");
+        }
+        // v0.5 is two numbers, so it passes the shape; no release is tagged so, and a
+        // probe landing on one would still be compared as a version.
+        assert_eq!(release_tag("v0.5"), Some(false));
+    }
+
+    /// The nightly probe: the feed's entry links, not links inside escaped notes, and
+    /// the channel's pick from them as the API list would pick.
+    #[test]
+    fn the_atom_feed_names_the_nightly_candidate() {
+        let feed = r#"<feed><entry><link rel="alternate" type="text/html" href="https://github.com/VertexShihab/Aeri/releases/tag/v0.5.2-nightly.20261228"/><content type="html">&lt;a href=&quot;https://github.com/VertexShihab/Aeri/releases/tag/v9.9.9&quot;&gt;notes&lt;/a&gt;</content></entry>
+<entry><link rel="alternate" type="text/html" href="https://github.com/VertexShihab/Aeri/releases/tag/v0.5.1"/></entry>
+<entry><link rel="alternate" type="text/html" href="https://github.com/VertexShihab/Aeri/releases/tag/test-wayland-tray-1"/></entry>
+<entry><link rel="alternate" type="text/html" href="https://github.com/VertexShihab/Aeri/releases/tag/v0.5.2-nightly.20261228"/></entry></feed>"#;
+        let tags = atom_tags(feed);
+        assert_eq!(tags, ["v0.5.2-nightly.20261228", "v0.5.1"]);
+        assert_eq!(pick_tag(&tags, true).as_deref(), Some("v0.5.2-nightly.20261228"));
+        assert_eq!(pick_tag(&tags, false).as_deref(), Some("v0.5.1"));
+        // Once 0.5.2 is out, nightly users get it over its own nightlies still listed.
+        let released = vec!["v0.5.2".to_owned(), "v0.5.2-nightly.20261228".to_owned(), "v0.5.1".to_owned()];
+        assert_eq!(pick_tag(&released, true).as_deref(), Some("v0.5.2"));
+        assert_eq!(pick_tag(&[], true), None);
+        assert!(atom_tags("not a feed").is_empty());
+    }
+
+    /// A probe landing on a 2.0.x joke release falls back to the API list, as checks
+    /// did when the list was all there was.
+    #[test]
+    fn joke_releases_are_known() {
+        assert!(joke("v2.0.3"));
+        assert!(joke("v2.0.2-nightly.20261124"));
+        assert!(!joke("v0.5.1"));
+        assert!(!joke("v2.1.0"));
+        assert!(!joke("v20.0.1"));
+    }
 
     #[test]
     fn a_rate_limit_ends_when_github_says() {

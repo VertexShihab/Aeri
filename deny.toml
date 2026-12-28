@@ -1,0 +1,4 @@
+[advisories]
+ignore = [
+    { id = "RUSTSEC-2026-0724", reason = "zbus is Linux-only here (tray/accessibility via ksni and accesskit_unix); the fix is in zbus 6, which those crates do not accept yet. Remove this once upstream moves to zbus 6." },
+]

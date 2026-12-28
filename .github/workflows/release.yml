@@ -372,6 +372,9 @@ jobs:
           GH_REPO: ${{ github.repository }}
           NIGHTLY: ${{ needs.prepare.outputs.nightly }}
         run: |
+          # The package was built in a container as root; copying it to its old
+          # name needs the folder writable.
+          sudo chmod -R a+w out
           cd out
           files=()
           for f in aeri-*-x86_64.pkg.tar.zst; do
